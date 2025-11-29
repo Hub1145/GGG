@@ -7,6 +7,7 @@ from datetime import datetime, timezone, timedelta, time
 from typing import Dict, List, Optional, Any, Tuple
 from pathlib import Path
 import json
+import os
 import dataclasses
 
 import ccxt # Import ccxt to catch specific exceptions
@@ -15,6 +16,7 @@ from fastapi import FastAPI, WebSocket, HTTPException, Query
 from fastapi.responses import JSONResponse
 import uvicorn
 from prometheus_client import make_asgi_app, Info
+from pydantic import BaseModel
 
 import pandas as pd
 
@@ -42,6 +44,8 @@ from core.logging_config import init_logging, get_logger
 # Global logger for initial setup messages, will be re-initialized within pipeline class
 _global_logger = get_logger(__name__)
 
+from analysis.generate_pump_stats import generate_stats
+
 # NEW IMPORTS FOR ALL EXCHANGES AND BACKTESTING
 try:
     from adapters.cex_adapters import CEX_ADAPTERS, get_cex_adapter
@@ -62,6 +66,24 @@ info_metric.info({
     'version': '2.0.0',
     'start_time': datetime.now(timezone.utc).isoformat()
 })
+
+# Pydantic models for API requests
+class Event(BaseModel):
+    symbol: str
+    timestamp: str
+
+class BacktestRequest(BaseModel):
+    start_date: str
+    end_date: str
+    pump_events: List[Event] = []
+    control_events: List[Event] = []
+    start_time: str = "00:00:00"
+    end_time: str = "23:59:59"
+    replay_speed: float = 10.0
+    enable_features: bool = True
+    enable_anomaly_detection: bool = True
+    data_type: str = "orderbook"
+
 
 class TradeOrderbookPipeline:
     def __init__(self, config_path: str):
@@ -329,73 +351,67 @@ class TradeOrderbookPipeline:
             
         if ALL_EXCHANGES_AVAILABLE:
             @self.app.post("/backtest/run")
-            async def run_backtest(
-                pump_symbols: Optional[List[str]] = Query(None, description="Comma-separated list of pump symbols"),
-                control_symbols: Optional[List[str]] = Query(None, description="Comma-separated list of control symbols"),
-                start_date: str = Query(..., description="Start date in YYYY-MM-DD format"),
-                end_date: str = Query(..., description="End date in YYYY-MM-DD format"),
-                start_time: Optional[str] = Query("00:00:00", description="Start time in HH:MM:SS format"),
-                end_time: Optional[str] = Query("23:59:59", description="End time in HH:MM:SS format"),
-                replay_speed: float = Query(10.0, description="Replay speed multiplier"),
-                enable_features: bool = Query(True, description="Enable feature extraction during backtest"),
-                enable_anomaly_detection: bool = Query(True, description="Enable anomaly detection during backtest"),
-                data_type: str = Query("orderbook", description="Type of data to use: 'orderbook', 'tradebook', or 'both'")
-            ):
+            async def run_backtest(request: BacktestRequest):
                 """Run a backtest with specified parameters, using data from Google Drive."""
                 try:
-                    start_datetime = datetime.strptime(f"{start_date} {start_time}", "%Y-%m-%d %H:%M:%S").replace(tzinfo=timezone.utc)
-                    end_datetime = datetime.strptime(f"{end_date} {end_time}", "%Y-%m-%d %H:%M:%S").replace(tzinfo=timezone.utc)
+                    run_id = f"backtest_{datetime.utcnow().strftime('%Y%m%d_%H%M%S_%f')}"
+                    start_datetime = datetime.strptime(f"{request.start_date} {request.start_time}", "%Y-%m-%d %H:%M:%S").replace(tzinfo=timezone.utc)
+                    end_datetime = datetime.strptime(f"{request.end_date} {request.end_time}", "%Y-%m-%d %H:%M:%S").replace(tzinfo=timezone.utc)
 
                     # Determine symbols to use for backtesting
-                    # If pump_symbols or control_symbols are provided, use them. Otherwise, use config.symbols.
-                    # This ensures that if only pump/control are set, they become the primary symbols.
-                    symbols_for_backtest = []
-                    if pump_symbols:
-                        symbols_for_backtest.extend(pump_symbols)
-                    if control_symbols:
-                        symbols_for_backtest.extend(control_symbols)
+                    pump_symbols = [event.symbol for event in request.pump_events]
+                    control_symbols = [event.symbol for event in request.control_events]
+
+                    symbols_for_backtest = sorted(list(set(pump_symbols + control_symbols)))
                     if not symbols_for_backtest:
+                        self.logger.warning("No pump or control symbols provided. Using symbols from config.")
                         symbols_for_backtest = self.config.get('symbols', [])
 
-                    # Construct pump and control event configurations with timestamps
-                    pump_events_config = []
-                    if pump_symbols:
-                        for symbol_str in pump_symbols:
-                            pump_events_config.append({"symbol": symbol_str.lower(), "timestamp": start_datetime.isoformat()})
-
-                    control_events_config = []
-                    if control_symbols:
-                        for symbol_str in control_symbols:
-                            control_events_config.append({"symbol": symbol_str.lower(), "timestamp": start_datetime.isoformat()})
-
                     bt_config = BacktestConfig(
+                        run_id=run_id,
                         start_date=start_datetime,
                         end_date=end_datetime,
-                        start_time_str=start_time,
-                        end_time_str=end_time,
-                        symbols=symbols_for_backtest, # Use the determined symbols
-                        pump_events_config=pump_events_config, # NEW: Pass constructed event configs
-                        control_events_config=control_events_config, # NEW: Pass constructed event configs
-                        exchanges=[], # Force empty list for GDRIVE to avoid exchange references
-                        data_source=DataSource.GDRIVE, # Force GDRIVE data source
-                        data_path="./historical_data", # Use default data path for Drive
+                        start_time_str=request.start_time,
+                        end_time_str=request.end_time,
+                        symbols=symbols_for_backtest,
+                        exchanges=[],
+                        data_source=DataSource.GDRIVE,
+                        data_path="./historical_data",
                         gdrive_api_key=self.config.get('backtesting', {}).get('gdrive_api_key'),
                         gdrive_orderbook_root_id=self.config.get('backtesting', {}).get('gdrive_orderbook_root_id'),
                         gdrive_orderbook_binance_root_id=self.config.get('backtesting', {}).get('gdrive_orderbook_binance_root_id'),
                         gdrive_tradebook_root_id=self.config.get('backtesting', {}).get('gdrive_tradebook_root_id'),
-                        data_type=data_type,
-                        replay_speed=replay_speed,
-                        enable_features=enable_features,
-                        enable_anomaly_detection=enable_anomaly_detection,
-                        output=self.config.get("output", {}) # Pass output configuration
+                        data_type=request.data_type,
+                        replay_speed=request.replay_speed,
+                        enable_features=request.enable_features,
+                        enable_anomaly_detection=request.enable_anomaly_detection,
+                        output=self.config.get("output", {})
                     )
                     
-                    self.logger.info(f"Backtest config received from Google Drive: {dataclasses.asdict(bt_config)}")
-                    self.logger.info(f"Features enabled: {enable_features}, Anomaly detection enabled: {enable_anomaly_detection}, Data type: {data_type}")
+                    self.logger.info(f"Backtest config received: {dataclasses.asdict(bt_config)}")
+                    self.logger.info(f"Pump Events: {request.pump_events}, Control Events: {request.control_events}")
 
                     self.backtest_engine = BacktestingEngine(bt_config, None, None) # Pass None for exchange_manager and data_loader for GDRIVE
                     results = await self.backtest_engine.run()
                     
+                    # After backtest, run analysis
+                    self.logger.info("Backtest complete. Starting event analysis...")
+                    pump_events_for_analysis = [(e.symbol, e.timestamp) for e in request.pump_events]
+                    control_events_for_analysis = [(e.symbol, e.timestamp) for e in request.control_events]
+
+                    output_dir = self.config.get("output", {}).get("output_directory", "./outputs")
+                    output_filename = os.path.join(output_dir, f"unified_{run_id}.jsonl")
+
+                    self.logger.info(f"Triggering analysis for backtest output file: '{output_filename}' with pump events: {pump_events_for_analysis} and control events: {control_events_for_analysis}")
+
+                    try:
+                        generate_stats(pump_events_for_analysis, control_events_for_analysis, data_path=output_filename)
+                        self.logger.info("Event analysis complete. Stats saved to ./outputs/pump_control_event_stats.csv")
+                    except Exception as analysis_exc:
+                        self.logger.error(f"Event analysis failed: {analysis_exc}", exc_info=True)
+                        # Decide if you want to raise an HTTPException here or just log it
+                        # For now, just log it and return backtest results
+
                     return {
                         "status": "completed",
                         "summary": {
@@ -412,7 +428,8 @@ class TradeOrderbookPipeline:
                     self.logger.error(f"Error during backtest run: {e}", exc_info=True)
                     raise HTTPException(status_code=400, detail=str(e))
                     
-            async def get_backtest_scenarios(
+            @self.app.post("/backtest/run/scenario")
+            async def run_backtest_scenario(
                 pump_symbols: Optional[List[str]] = Query(None, description="Comma-separated list of pump symbols (optional)"),
                 control_symbols: Optional[List[str]] = Query(None, description="Comma-separated list of control symbols (optional)"),
                 start_date: Optional[str] = Query(None, description="Start date in YYYY-MM-DD format (optional)"),
@@ -445,36 +462,14 @@ class TradeOrderbookPipeline:
                     if not symbols_for_backtest:
                         symbols_for_backtest = self.config.get('symbols', []) # Fallback to general symbols if none provided
 
-                    # Construct pump and control event configurations with timestamps for scenario preview
-                    pump_events_config_scenario = []
-                    if pump_symbols:
-                        for symbol_str in pump_symbols:
-                            pump_events_config_scenario.append({"symbol": symbol_str.lower(), "timestamp": start_datetime.isoformat()})
-
-                    control_events_config_scenario = []
-                    if control_symbols:
-                        for symbol_str in control_symbols:
-                            control_events_config_scenario.append({"symbol": symbol_str.lower(), "timestamp": start_datetime.isoformat()})
-
-                    # Construct pump and control event configurations with timestamps for scenario preview
-                    pump_events_config_scenario = []
-                    if pump_symbols:
-                        for symbol_str in pump_symbols:
-                            pump_events_config_scenario.append({"symbol": symbol_str.lower(), "timestamp": start_datetime.isoformat()})
-
-                    control_events_config_scenario = []
-                    if control_symbols:
-                        for symbol_str in control_symbols:
-                            control_events_config_scenario.append({"symbol": symbol_str.lower(), "timestamp": start_datetime.isoformat()})
-
+                    run_id = f"scenario_{datetime.utcnow().strftime('%Y%m%d_%H%M%S_%f')}"
                     bt_config = BacktestConfig(
+                        run_id=run_id,
                         start_date=start_datetime,
                         end_date=end_datetime,
                         start_time_str=start_time,
                         end_time_str=end_time,
                         symbols=symbols_for_backtest, # Use the determined symbols
-                        pump_events_config=pump_events_config_scenario, # NEW: Pass constructed event configs
-                        control_events_config=control_events_config_scenario, # NEW: Pass constructed event configs
                         exchanges=[], # Force empty list for GDRIVE to avoid exchange references
                         gdrive_api_key=self.config.get('backtesting', {}).get('gdrive_api_key'),
                         gdrive_orderbook_root_id=self.config.get('backtesting', {}).get('gdrive_orderbook_root_id'),
