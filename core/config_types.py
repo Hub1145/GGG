@@ -21,8 +21,6 @@ class BacktestConfig:
     end_date: datetime
     symbols: List[str]
     exchanges: List[str] # Moved to before default arguments
-    pump_events_config: List[Dict[str, str]] = field(default_factory=list) # NEW: Stores list of {"symbol": "...", "timestamp": "..."}
-    control_events_config: List[Dict[str, str]] = field(default_factory=list) # NEW: Stores list of {"symbol": "...", "timestamp": "..."}
     start_time_str: str = "00:00:00"
     end_time_str: str = "23:59:59"
     data_source: DataSource = DataSource.GDRIVE
